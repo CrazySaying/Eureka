@@ -3,7 +3,6 @@ package org.valkyrienskies.eureka.blockentity
 import net.minecraft.commands.arguments.EntityAnchorArgument
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction.Axis
-import net.minecraft.core.registries.BuiltInRegistries
 import net.minecraft.core.registries.Registries
 import net.minecraft.network.chat.Component
 import net.minecraft.resources.ResourceLocation
@@ -20,10 +19,13 @@ import net.minecraft.world.level.block.entity.BlockEntity
 import net.minecraft.world.level.block.state.BlockState
 import net.minecraft.world.level.block.state.properties.BlockStateProperties.HORIZONTAL_FACING
 import net.minecraft.world.level.block.state.properties.Half
+import net.minecraft.world.phys.Vec3
 import org.joml.Vector3d
 import org.joml.Vector3dc
-import org.valkyrienskies.core.api.ships.ServerShip
-import org.valkyrienskies.core.api.ships.getAttachment
+import org.valkyrienskies.core.api.VsBeta
+import org.valkyrienskies.core.api.attachment.getAttachment
+import org.valkyrienskies.core.api.ships.LoadedServerShip
+import org.valkyrienskies.core.api.util.GameTickOnly
 import org.valkyrienskies.eureka.EurekaBlockEntities
 import org.valkyrienskies.eureka.EurekaConfig
 import org.valkyrienskies.eureka.EurekaMod
@@ -33,7 +35,7 @@ import org.valkyrienskies.eureka.ship.EurekaShipControl
 import org.valkyrienskies.eureka.util.ShipAssembler
 import org.valkyrienskies.mod.common.ValkyrienSkiesMod
 import org.valkyrienskies.mod.common.entity.ShipMountingEntity
-import org.valkyrienskies.mod.common.getShipObjectManagingPos
+import org.valkyrienskies.mod.common.getLoadedShipManagingPos
 import org.valkyrienskies.mod.common.util.toDoubles
 import org.valkyrienskies.mod.common.util.toJOMLD
 import org.valkyrienskies.mod.util.logger
@@ -44,11 +46,14 @@ import org.valkyrienskies.mod.util.logger
 class ShipHelmBlockEntity(pos: BlockPos, state: BlockState) :
     BlockEntity(EurekaBlockEntities.SHIP_HELM.get(), pos, state), MenuProvider {
 
-    private val ship: ServerShip? get() = (level as ServerLevel).getShipObjectManagingPos(this.blockPos)
+    @OptIn(GameTickOnly::class)
+    private val ship: LoadedServerShip? get() = (level as ServerLevel).getLoadedShipManagingPos(this.blockPos)
+    @OptIn(GameTickOnly::class, VsBeta::class)
     private val control: EurekaShipControl? get() = ship?.getAttachment(EurekaShipControl::class.java)
     private val seats = mutableListOf<ShipMountingEntity>()
+    @OptIn(GameTickOnly::class)
     val assembled get() = ship != null
-    val aligning get() = control?.aligning ?: false
+    val aligning get() = control?.aligning == true
     private var shouldDisassembleWhenPossible = false
 
     override fun createMenu(id: Int, playerInventory: Inventory, player: Player): AbstractContainerMenu {
@@ -63,20 +68,36 @@ class ShipHelmBlockEntity(pos: BlockPos, state: BlockState) :
     fun spawnSeat(blockPos: BlockPos, state: BlockState, level: ServerLevel): ShipMountingEntity {
         val newPos = blockPos.relative(state.getValue(HorizontalDirectionalBlock.FACING))
         val newState = level.getBlockState(newPos)
-        val newShape = newState.getShape(level, newPos)
-        val newBlock = newState.block
-        var height = 0.5
+        var height = 0.0
         if (!newState.isAir) {
             height = if (
-                newBlock is StairBlock &&
+                newState.block is StairBlock &&
                 (!newState.hasProperty(StairBlock.HALF) || newState.getValue(StairBlock.HALF) == Half.BOTTOM)
             )
                 0.5 // Valid StairBlock
             else
-                newShape.max(Axis.Y)
+                newState.getShape(level, newPos).max(Axis.Y)
+        } else {
+            val stateBelow = level.getBlockState(BlockPos(newPos.x, newPos.y - 1, newPos.z))
+
+            // If block below expected seat is valid slab or stair, move seat down one block
+            val shapeHeight = stateBelow.getShape(level, newPos).max(Axis.Y)
+            // if block is slab or higher
+            if (shapeHeight >= 0.5 && shapeHeight < 1.0) {
+                height = shapeHeight - 1.0
+            }
         }
+
         val entity = ValkyrienSkiesMod.SHIP_MOUNTING_ENTITY_TYPE.create(level)!!.apply {
-            val seatEntityPos: Vector3dc = Vector3d(newPos.x + .5, (newPos.y - .5) + height, newPos.z + .5)
+
+            val offset =
+                if (height > 0.15)
+                    // when seated, place player 0.1m closer to helm
+                    state.getValue(HorizontalDirectionalBlock.FACING).normal.toDoubles().scale(-0.1).add(.5, height - .5, .5)
+                else
+                    Vec3(.5, height + 0.1, .5)
+
+            val seatEntityPos: Vector3dc = Vector3d(newPos.x + offset.x, newPos.y + offset.y, newPos.z + offset.z)
             moveTo(seatEntityPos.x(), seatEntityPos.y(), seatEntityPos.z())
 
             lookAt(
@@ -112,6 +133,7 @@ class ShipHelmBlockEntity(pos: BlockPos, state: BlockState) :
         return ride
     }
 
+    @OptIn(VsBeta::class, GameTickOnly::class)
     fun tick() {
         if (shouldDisassembleWhenPossible && ship?.getAttachment<EurekaShipControl>()?.canDisassemble == true) {
             this.disassemble()
@@ -120,6 +142,7 @@ class ShipHelmBlockEntity(pos: BlockPos, state: BlockState) :
     }
 
     // Needs to get called server-side
+    @OptIn(GameTickOnly::class, VsBeta::class)
     fun assemble(player: Player) {
         val level = level as ServerLevel
 
@@ -127,29 +150,20 @@ class ShipHelmBlockEntity(pos: BlockPos, state: BlockState) :
         val blockState = level.getBlockState(blockPos)
         if (blockState.block !is ShipHelmBlock) return
 
-        var helmCount = 0
         val builtShip = ShipAssembler.collectBlocks(
             level,
             blockPos
         ) {
-            val allowed = !it.isAir && !it.`is`(ASSEMBLE_BLACKLIST) &&
-            // TODO: Remove blockBlacklist
-            !(EurekaConfig.SERVER.blockBlacklist.isNotEmpty() && EurekaConfig.SERVER.blockBlacklist.contains(BuiltInRegistries.BLOCK.getKey(it.block).toString()))
-            // This isn't the best way to count helms, but it'll work I promise!
-            if (allowed && it.block is ShipHelmBlock) {
-                helmCount++
-            }
-            return@collectBlocks allowed
+            return@collectBlocks !it.isAir && !it.`is`(ASSEMBLE_BLACKLIST)
         }
 
         if (builtShip == null) {
-            player.displayClientMessage(Component.translatable("Ship is too big! Max size is ${EurekaConfig.SERVER.maxShipBlocks} blocks (changeable in the config)"), true)
-            logger.warn("Failed to assemble ship for ${player.name.string}")
-        } else {
-            EurekaShipControl.getOrCreate(builtShip).helms = helmCount
+            player.displayClientMessage(Component.translatable("info.vs_eureka.too_big", EurekaConfig.SERVER.maxShipBlocks), true)
+            logger.warn("Failed to assemble to large of a ship for ${player.name.string}")
         }
     }
 
+    @OptIn(GameTickOnly::class)
     fun disassemble() {
         val ship = ship ?: return
         val level = level ?: return
@@ -170,7 +184,7 @@ class ShipHelmBlockEntity(pos: BlockPos, state: BlockState) :
             this.blockPos,
             BlockPos.containing(inWorld.x, inWorld.y, inWorld.z)
         )
-        // ship.die() TODO i think we do need this no? or autodetecting on all air
+        // ship.die() TODO i think we do need this no? or autodetect on all air
 
         shouldDisassembleWhenPossible = false
     }
